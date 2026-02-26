@@ -1311,6 +1311,124 @@ TYPE is the file type string."
       (> mtime1 mtime2)))))
 
 ;; ============================================================================
+;; High-level operations
+;; ============================================================================
+
+(defun tramp-rpc--dir-locals-candidate-files (&optional base-el-only)
+  "Return dir-locals candidate file names.
+When BASE-EL-ONLY is non-nil, return only `dir-locals-file'."
+  (let ((file-1 dir-locals-file)
+        (file-2 (and (string-match "\\.el\\'" dir-locals-file)
+                     (replace-match "-2.el" t nil dir-locals-file))))
+    (if base-el-only
+        (list file-1)
+      (delq nil (list file-1 file-2)))))
+
+(defun tramp-rpc-handle-dir-locals--all-files (directory &optional base-el-only)
+  "Like `dir-locals--all-files' for TRAMP-RPC files.
+Return readable dir-locals files in DIRECTORY in increasing priority order."
+  (with-parsed-tramp-file-name
+      (if (file-name-absolute-p directory)
+          directory
+        (file-name-concat default-directory directory))
+      nil
+    (let* ((localdir (directory-file-name localname))
+           (names (tramp-rpc--dir-locals-candidate-files base-el-only))
+           (result (tramp-rpc--call
+                    v "highlevel.test_files_in_dir"
+                    `((directory . ,(tramp-rpc--path-to-bytes localdir))
+                      (names . ,(vconcat names))))))
+      (mapcar (lambda (path)
+                (tramp-make-tramp-file-name v (tramp-rpc--decode-string path)))
+              result))))
+
+(defun tramp-rpc-handle-locate-dominating-file (file name)
+  "Like `locate-dominating-file' for TRAMP-RPC files.
+For string/list NAME, uses a high-level RPC call.  Predicate NAME falls back
+to the built-in implementation."
+  ;; This intentionally ignores `locate-dominating-stop-dir-regexp'.
+  (if (functionp name)
+      (tramp-run-real-handler #'locate-dominating-file (list file name))
+    (with-parsed-tramp-file-name
+        (if (file-name-absolute-p file)
+            file
+          (file-name-concat default-directory file))
+        nil
+      (let* ((names (ensure-list name))
+             (result (tramp-rpc--call
+                      v "highlevel.locate_dominating_file_multi"
+                      `((file . ,(tramp-rpc--path-to-bytes localname))
+                        (names . ,(vconcat names))))))
+        (when-let* ((marker (car result))
+                    (marker-path (tramp-rpc--decode-string marker)))
+          (tramp-make-tramp-file-name v (file-name-directory marker-path)))))))
+
+(defun tramp-rpc--dir-locals-cache-update (file cache)
+  "Call RPC helper for `dir-locals-find-file' update using FILE and CACHE."
+  (with-parsed-tramp-file-name
+      (if (file-name-absolute-p file)
+          file
+        (file-name-concat default-directory file))
+      nil
+    (let* ((file-connection (file-remote-p file))
+           (names (tramp-rpc--dir-locals-candidate-files nil))
+           (cache-dirs
+            (seq-uniq
+             (cl-loop
+              for cache-entry in cache
+              for cache-dir = (car cache-entry)
+              when (string= file-connection (file-remote-p cache-dir))
+              collect (file-local-name cache-dir)))))
+      (tramp-rpc--call
+       v "highlevel.dir_locals_find_file_cache_update"
+       `((file . ,(tramp-rpc--path-to-bytes localname))
+         (names . ,(vconcat names))
+         (cache_dirs . ,(vconcat cache-dirs)))))))
+
+(defun tramp-rpc-handle-dir-locals-find-file (file)
+  "Like `dir-locals-find-file' for TRAMP-RPC files."
+  (let* ((file (if (file-name-absolute-p file)
+                   file
+                 (file-name-concat default-directory file)))
+         (file-connection (file-remote-p file))
+         (cache-update (tramp-rpc--dir-locals-cache-update file dir-locals-directory-cache))
+         (locals-dir-update (alist-get 'locals cache-update))
+         (locals-dir (when locals-dir-update
+                       (concat file-connection
+                               (tramp-rpc--decode-string
+                                (alist-get 'dir locals-dir-update)))))
+         (cache-dir-update (alist-get 'cache cache-update))
+         (cache-dir (when cache-dir-update
+                      (concat file-connection
+                              (tramp-rpc--decode-string
+                               (alist-get 'dir cache-dir-update)))))
+         (dir-elt (when cache-dir
+                    (seq-find (lambda (elt) (string= (car elt) cache-dir))
+                              dir-locals-directory-cache))))
+    (if (and dir-elt
+             (or (null locals-dir)
+                 (<= (length locals-dir) (length (car dir-elt)))))
+        ;; Potential cache hit, verify mtimes.
+        (if (or (null (nth 2 dir-elt))
+                (let ((cached-files (alist-get 'files cache-dir-update)))
+                  (and cached-files
+                       (time-equal-p
+                        (nth 2 dir-elt)
+                        (let ((latest 0))
+                          (dolist (f cached-files latest)
+                            (let ((f-time (seconds-to-time (alist-get 'mtime f))))
+                              (when (time-less-p latest f-time)
+                                (setq latest f-time))))))))
+            dir-elt
+          (progn
+            ;; Cache entry invalid, clear and return discovered locals dir.
+            (setq dir-locals-directory-cache
+                  (delq dir-elt dir-locals-directory-cache))
+            locals-dir))
+      ;; No cache entry.
+      locals-dir))))
+
+;; ============================================================================
 ;; Directory operations
 ;; ============================================================================
 
@@ -2482,6 +2600,9 @@ Also controls process exit detection latency."
     ;; RPC-based path and VC operations
     ;; =========================================================================
     (expand-file-name . tramp-rpc-handle-expand-file-name)
+    (locate-dominating-file . tramp-rpc-handle-locate-dominating-file)
+    (dir-locals-find-file . tramp-rpc-handle-dir-locals-find-file)
+    (dir-locals--all-files . tramp-rpc-handle-dir-locals--all-files)
     (vc-registered . tramp-rpc-handle-vc-registered)
 
     ;; =========================================================================
@@ -2535,6 +2656,38 @@ Also controls process exit detection latency."
     )
   "Alist of handler functions for TRAMP-RPC method.")
 
+;; ============================================================================
+;; Native TRAMP external operations (high-level operation hooks)
+;; ============================================================================
+
+(defconst tramp-rpc--external-operations
+  '((locate-dominating-file . tramp-rpc-handle-locate-dominating-file)
+    (dir-locals-find-file . tramp-rpc-handle-dir-locals-find-file)
+    (dir-locals--all-files . tramp-rpc-handle-dir-locals--all-files))
+  "High-level operations registered via `tramp-add-external-operation'.")
+
+(defvar tramp-rpc--external-operations-registered nil
+  "Non-nil when TRAMP external operations have been registered for RPC.")
+
+(defun tramp-rpc-register-external-operations ()
+  "Register TRAMP high-level operations for the RPC backend.
+On TRAMP versions without `tramp-add-external-operation', this is a no-op."
+  (interactive)
+  (when (and (fboundp 'tramp-add-external-operation)
+             (not tramp-rpc--external-operations-registered))
+    (dolist (entry tramp-rpc--external-operations)
+      (tramp-add-external-operation (car entry) (cdr entry) 'tramp-rpc))
+    (setq tramp-rpc--external-operations-registered t)))
+
+(defun tramp-rpc-unregister-external-operations ()
+  "Remove TRAMP high-level operation registrations for the RPC backend."
+  (interactive)
+  (when (and (fboundp 'tramp-remove-external-operation)
+             tramp-rpc--external-operations-registered)
+    (dolist (entry tramp-rpc--external-operations)
+      (tramp-remove-external-operation (car entry) 'tramp-rpc))
+    (setq tramp-rpc--external-operations-registered nil)))
+
 ;;;###autoload
 (defun tramp-rpc-file-name-handler (operation &rest args)
   "Invoke TRAMP-RPC file name handler for OPERATION with ARGS."
@@ -2561,6 +2714,12 @@ VEC-OR-FILENAME can be either a tramp-file-name struct or a filename string."
 (tramp-register-foreign-file-name-handler
  #'tramp-rpc-file-name-p #'tramp-rpc-file-name-handler)
 
+;; Register high-level operations after feature is fully loaded.
+;; `tramp-add-external-operation' calls `(require BACKEND)`, so registering
+;; during initial load would recurse on `tramp-rpc' itself.
+(with-eval-after-load 'tramp-rpc
+  (tramp-rpc-register-external-operations))
+
 ;; ============================================================================
 ;; Unload support
 ;; ============================================================================
@@ -2574,6 +2733,8 @@ Removes advice and cleans up async processes."
   (tramp-rpc--cleanup-async-processes)
   ;; Clean up PTY processes (from tramp-rpc-process module)
   (tramp-rpc--cleanup-pty-processes)
+  ;; Unregister high-level operations if available
+  (tramp-rpc-unregister-external-operations)
   ;; Return nil to allow normal unload to proceed
   nil)
 
