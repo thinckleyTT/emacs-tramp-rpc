@@ -2201,9 +2201,15 @@ Handles tilde expansion by looking up the remote home directory."
                 (tramp-run-real-handler #'expand-file-name (list expanded))))))))
      ;; Relative path
      (t
-      (tramp-make-tramp-file-name
-       (tramp-dissect-file-name dir)
-       (expand-file-name name (tramp-file-local-name dir)))))))
+      (with-parsed-tramp-file-name dir nil
+        (let* ((base (if (string-prefix-p "~" localname)
+                         (tramp-rpc--expand-tilde v localname)
+                       localname))
+               (default-directory tramp-compat-temporary-file-directory))
+          (tramp-make-tramp-file-name
+           v
+           (tramp-drop-volume-letter
+            (tramp-run-real-handler #'expand-file-name (list name base))))))))))
 
 (defun tramp-rpc--expand-tilde (vec localname)
   "Expand tilde in LOCALNAME for remote connection VEC.
