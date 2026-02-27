@@ -1501,21 +1501,11 @@ to the built-in implementation."
                  (tramp-connectable-p v))
         (all-completions
          filename
-         ;; Get all entries in the directory
-(let* ((result (tramp-rpc--call v "dir.list"
-                                          (append (tramp-rpc--encode-path localname)
-                                                  '((include_attrs . :msgpack-false)
-                                                    (include_hidden . t)))))
-                ;; Convert vector to list if needed
+         (let* ((result (tramp-rpc--call v "dir.completions"
+                                         `((directory . ,(tramp-rpc--path-to-bytes localname))
+                                           (prefix . ,filename))))
                 (entries (if (vectorp result) (append result nil) result)))
-           ;; Build list of names with trailing / for directories
-           (mapcar (lambda (entry)
-                     (let ((name (tramp-rpc--decode-filename entry))
-                           (file-type (alist-get 'type entry)))
-                       (if (equal file-type "directory")
-                           (concat name "/")
-                         name)))
-                   entries)))))))
+           (mapcar #'tramp-rpc--decode-string entries)))))))
 
 (defun tramp-rpc-handle-make-directory (dir &optional parents)
   "Like `make-directory' for TRAMP-RPC files."

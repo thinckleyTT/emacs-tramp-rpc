@@ -391,11 +391,13 @@ fn completions_sync(directory: &str, prefix: &str) -> Result<Vec<String>, std::i
         let name = entry.file_name().to_string_lossy().to_string();
 
         if name.starts_with(prefix) {
-            // file_type() uses d_type on Linux - no extra stat syscall
-            let suffix = if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                "/"
-            } else {
-                ""
+            // file_type() uses d_type on Linux (fast path).
+            // Only follow metadata for symlinks, so symlinked directories
+            // are marked with "/" like regular directories.
+            let suffix = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => "/",
+                Ok(ft) if ft.is_symlink() && entry.path().is_dir() => "/",
+                _ => "",
             };
             completions.push(format!("{}{}", name, suffix));
         }
