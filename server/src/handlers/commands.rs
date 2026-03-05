@@ -219,6 +219,18 @@ fn find_existing_start(path: &Path) -> Option<PathBuf> {
     Some(canonical_or_original(&current))
 }
 
+fn find_existing_start_lexical(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return Some(path.to_path_buf());
+    }
+
+    let mut current = path.to_path_buf();
+    while !current.exists() {
+        current = current.parent()?.to_path_buf();
+    }
+    Some(current)
+}
+
 fn as_search_dir(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
         Some(path.to_path_buf())
@@ -298,7 +310,9 @@ pub async fn highlevel_locate_dominating_file_multi(params: &Value) -> HandlerRe
 
     tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(&params.file);
-        let Some(existing_start) = find_existing_start(&path) else {
+        // Preserve lexical path shape instead of canonicalizing symlinks.
+        // TRAMP clients rely on this to compute repo-relative paths correctly.
+        let Some(existing_start) = find_existing_start_lexical(&path) else {
             return Ok(Value::Array(vec![]));
         };
         let Some(start_dir) = as_search_dir(&existing_start) else {
