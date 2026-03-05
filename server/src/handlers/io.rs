@@ -48,15 +48,24 @@ pub async fn read(params: &Value) -> HandlerResult {
 
     // Read the content
     let content = if let Some(length) = params.length {
-        let mut buf = vec![0u8; length];
-        let bytes_read = file
-            .read(&mut buf)
+        // Read up to LENGTH bytes in a single pass. `take` keeps reads bounded.
+        let mut buf = Vec::with_capacity(length);
+        let mut reader = file.take(length as u64);
+        reader
+            .read_to_end(&mut buf)
             .await
             .map_err(|e| map_io_error(e, &path_str))?;
-        buf.truncate(bytes_read);
         buf
     } else {
+        // Pre-size from metadata to avoid repeated reallocations on large reads.
         let mut buf = Vec::new();
+        if let Ok(metadata) = file.metadata().await {
+            let mut expected_len = metadata.len() as usize;
+            if let Some(offset) = params.offset {
+                expected_len = expected_len.saturating_sub(offset as usize);
+            }
+            buf.reserve(expected_len);
+        }
         file.read_to_end(&mut buf)
             .await
             .map_err(|e| map_io_error(e, &path_str))?;

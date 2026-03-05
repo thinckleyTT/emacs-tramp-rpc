@@ -191,6 +191,31 @@ Set to t to enable debugging for hang diagnosis."
   :type 'boolean
   :group 'tramp-rpc)
 
+(defcustom tramp-rpc-call-timeout 30
+  "Default timeout in seconds for synchronous RPC calls.
+This timeout is used by `tramp-rpc--call'. Increase it for
+large file operations or slow links."
+  :type 'number
+  :group 'tramp-rpc)
+
+(defcustom tramp-rpc-call-poll-interval 0.1
+  "Polling interval in seconds while waiting for synchronous RPC responses.
+Lower values can reduce latency but use more CPU."
+  :type 'number
+  :group 'tramp-rpc)
+
+(defcustom tramp-rpc-large-read-threshold-bytes (* 1024 1024)
+  "Read size threshold where TRAMP-RPC switches to chunked reads.
+When a full-file `insert-file-contents' call targets a file at or above this
+size, reads are issued in chunks to reduce large message burst overhead."
+  :type 'integer
+  :group 'tramp-rpc)
+
+(defcustom tramp-rpc-large-read-chunk-bytes (* 512 1024)
+  "Chunk size for large `insert-file-contents' RPC reads."
+  :type 'integer
+  :group 'tramp-rpc)
+
 (defun tramp-rpc--debug (format-string &rest args)
   "Log a debug message to *tramp-rpc-debug* buffer if debugging is enabled.
 FORMAT-STRING and ARGS are passed to `format'."
@@ -200,6 +225,22 @@ FORMAT-STRING and ARGS are passed to `format'."
       (insert (format-time-string "[%Y-%m-%d %H:%M:%S.%3N] ")
               (apply #'format format-string args)
               "\n"))))
+
+(defun tramp-rpc--connection-filter-stats (process bytes delta-loops)
+  "Track filter stats on PROCESS for debugging.
+BYTES is the number of bytes received in this callback and DELTA-LOOPS is the
+number of complete message decode loops handled."
+  (when tramp-rpc-debug
+    (let* ((total-bytes (+ bytes (or (process-get process :tramp-rpc-bytes-received) 0)))
+           (loops (+ delta-loops (or (process-get process :tramp-rpc-decode-loops) 0)))
+           (messages (+ (if (> delta-loops 0) delta-loops 0)
+                        (or (process-get process :tramp-rpc-messages-decoded) 0)))
+           (pending (with-current-buffer (process-buffer process) (buffer-size)))
+           (max-pending (max pending (or (process-get process :tramp-rpc-max-pending-bytes) 0))))
+      (process-put process :tramp-rpc-bytes-received total-bytes)
+      (process-put process :tramp-rpc-decode-loops loops)
+      (process-put process :tramp-rpc-messages-decoded messages)
+      (process-put process :tramp-rpc-max-pending-bytes max-pending))))
 
 ;; ============================================================================
 ;; Connection management
@@ -606,6 +647,11 @@ Returns non-nil on success."
     
     ;; Set up filter for async response handling
     (set-process-filter process #'tramp-rpc--connection-filter)
+    ;; Per-process debug counters for profiling framing behavior.
+    (process-put process :tramp-rpc-bytes-received 0)
+    (process-put process :tramp-rpc-decode-loops 0)
+    (process-put process :tramp-rpc-messages-decoded 0)
+    (process-put process :tramp-rpc-max-pending-bytes 0)
 
     ;; Store connection
     (tramp-rpc--set-connection vec process buffer)
@@ -646,7 +692,8 @@ Returns non-nil on success."
   "Filter for RPC connection PROCESS receiving OUTPUT.
 Handles async responses by dispatching to registered callbacks.
 Uses length-prefixed binary framing: <4-byte BE length><msgpack payload>."
-  (let ((buffer (process-buffer process)))
+  (let ((buffer (process-buffer process))
+        (decode-loops 0))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         ;; Append output to buffer
@@ -654,36 +701,40 @@ Uses length-prefixed binary framing: <4-byte BE length><msgpack payload>."
         (insert output)
         (tramp-rpc--debug "FILTER received %d bytes, buffer-size=%d"
                          (length output) (buffer-size))
-        ;; Process complete messages
-        (goto-char (point-min))
-        (let ((result t))
-          (while result
-            (setq result (tramp-rpc-protocol-try-read-message
-                          (buffer-substring (point-min) (point-max))))
-            (when result
-              (let ((response (car result))
-                    (remaining (cdr result)))
-                ;; Replace buffer contents with remaining data
-                (erase-buffer)
-                (insert remaining)
-                (goto-char (point-min))
-                ;; Check for server-initiated notification (no id, has method)
-                (if (plist-get response :notification)
-                    (tramp-rpc--handle-notification
-                     process
-                     (plist-get response :method)
-                     (plist-get response :params))
-                  ;; Handle normal response
-                  (let* ((id (plist-get response :id))
-                         (callback (gethash id tramp-rpc--async-callbacks)))
-                    (if callback
-                        (progn
-                          (tramp-rpc--debug "FILTER dispatching async id=%s" id)
-                          (remhash id tramp-rpc--async-callbacks)
-                          (funcall callback response))
-                      ;; Not an async response - store for sync code
-                      (tramp-rpc--debug "FILTER storing sync response id=%s" id)
-                      (puthash id response (tramp-rpc--get-pending-responses buffer)))))))))))))
+        ;; Process complete messages without copying the whole buffer each loop.
+        (let ((continue t))
+          (while continue
+            (setq continue nil)
+            (when (>= (buffer-size) 4)
+              (let* ((msg-len (msgpack-bytes-to-unsigned
+                               (buffer-substring-no-properties (point-min) (+ (point-min) 4))))
+                     (total-len (+ 4 msg-len)))
+                (when (>= (buffer-size) total-len)
+                  (let* ((payload (buffer-substring-no-properties
+                                   (+ (point-min) 4)
+                                   (+ (point-min) total-len)))
+                         (response (tramp-rpc-protocol-decode-response payload)))
+                    (delete-region (point-min) (+ (point-min) total-len))
+                    (cl-incf decode-loops)
+                    ;; Check for server-initiated notification (no id, has method)
+                    (if (plist-get response :notification)
+                        (tramp-rpc--handle-notification
+                         process
+                         (plist-get response :method)
+                         (plist-get response :params))
+                      ;; Handle normal response
+                      (let* ((id (plist-get response :id))
+                             (callback (gethash id tramp-rpc--async-callbacks)))
+                        (if callback
+                            (progn
+                              (tramp-rpc--debug "FILTER dispatching async id=%s" id)
+                              (remhash id tramp-rpc--async-callbacks)
+                              (funcall callback response))
+                          ;; Not an async response - store for sync code
+                          (tramp-rpc--debug "FILTER storing sync response id=%s" id)
+                          (puthash id response (tramp-rpc--get-pending-responses buffer)))))
+                    (setq continue t)))))))))
+    (tramp-rpc--connection-filter-stats process (length output) decode-loops)))
 
 (defun tramp-rpc--call-async (vec method params callback)
   "Call METHOD with PARAMS asynchronously on the RPC server for VEC.
@@ -704,7 +755,10 @@ Returns the request ID."
 (defun tramp-rpc--call (vec method params)
   "Call METHOD with PARAMS on the RPC server for VEC.
 Returns the result or signals an error."
-  (tramp-rpc--call-with-timeout vec method params 30 0.1))
+  (tramp-rpc--call-with-timeout
+   vec method params
+   tramp-rpc-call-timeout
+   tramp-rpc-call-poll-interval))
 
 (defun tramp-rpc--call-fast (vec method params)
   "Call METHOD with PARAMS with shorter timeout for low-latency ops.
@@ -1729,25 +1783,70 @@ Supported switches: -a -t -S -r -h --group-directories-first."
   (let (result)
     (with-parsed-tramp-file-name filename nil
       (unwind-protect
-          (let* ((params (tramp-rpc--encode-path localname))
-                 (_ (when beg (push `(offset . ,beg) params)))
-                 (_ (when end (push `(length . ,(- end (or beg 0))) params)))
-                 (rpc-result (tramp-rpc--call v "file.read" params))
-                 ;; With MessagePack, content is already raw bytes (unibyte string)
-                 (content (alist-get 'content rpc-result))
-                 (size (length content))
-                 (point-before (point)))
+          (let* ((point-before (point))
+                 (file-size nil)
+                 (chunked-read
+                  (and (null beg)
+                       (null end)
+                       (>= tramp-rpc-large-read-threshold-bytes 1)
+                       (let* ((stat-result
+                               (ignore-errors
+                                 (tramp-rpc--call
+                                  v "file.stat"
+                                  (append (tramp-rpc--encode-path localname)
+                                          '((lstat . :msgpack-false))))))
+                              (size (and stat-result (alist-get 'size stat-result))))
+                         (when (numberp size)
+                           (setq file-size size)
+                           (>= size tramp-rpc-large-read-threshold-bytes)))))
+                 (size 0))
 
             (when replace
               (delete-region (point-min) (point-max))
               (setq point-before (point-min)))
 
-            ;; Insert raw bytes and let Emacs detect/decode the encoding
-            ;; This matches what standard TRAMP does for proper encoding handling
+            (if chunked-read
+                ;; Fast path: try one large read first. On transient timeout or
+                ;; framing hiccup, fall back to chunked reads for resilience.
+                (condition-case read-err
+                    (let* ((rpc-result (tramp-rpc--call v "file.read"
+                                                        (tramp-rpc--encode-path localname)))
+                           (content (alist-get 'content rpc-result)))
+                      (setq size (length content))
+                      (insert content))
+                  (error
+                   (tramp-rpc--debug "Large single read failed (%s), falling back to chunked mode"
+                                     read-err)
+                   (let* ((offset 0)
+                          (chunk-size (max 1 tramp-rpc-large-read-chunk-bytes)))
+                     (while (< offset file-size)
+                       (let* ((remaining (- file-size offset))
+                              (this-len (min chunk-size remaining))
+                              (params (append (tramp-rpc--encode-path localname)
+                                              `((offset . ,offset) (length . ,this-len))))
+                              (rpc-result (tramp-rpc--call v "file.read" params))
+                              (content (alist-get 'content rpc-result))
+                              (chunk-read (length content)))
+                         ;; If server returns fewer bytes (EOF or short read), stop safely.
+                         (if (<= chunk-read 0)
+                             (setq offset file-size)
+                           (insert content)
+                           (cl-incf size chunk-read)
+                           (cl-incf offset chunk-read)))))))
+              (let* ((params (tramp-rpc--encode-path localname))
+                     (_ (when beg (push `(offset . ,beg) params)))
+                     (_ (when end (push `(length . ,(- end (or beg 0))) params)))
+                     (rpc-result (tramp-rpc--call v "file.read" params))
+                     ;; With MessagePack, content is already raw bytes (unibyte string)
+                     (content (alist-get 'content rpc-result)))
+                (setq size (length content))
+                (insert content)))
+
+            ;; Insert raw bytes and let Emacs detect/decode the encoding.
+            ;; This matches what standard TRAMP does for proper encoding handling.
             (let ((coding-system-for-read 'undecided))
-              (insert content)
-              ;; Decode the inserted region using Emacs' coding system detection
-              ;; This properly handles UTF-8, Chinese, and other encodings
+              ;; Decode the inserted region using Emacs' coding system detection.
+              ;; This properly handles UTF-8, Chinese, and other encodings.
               (decode-coding-inserted-region point-before (point) filename visit beg end replace))
 
             (setq result (list filename size)))
